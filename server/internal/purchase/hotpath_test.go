@@ -419,3 +419,106 @@ func TestQueueSignalDispatchesPrebuiltCheckoutImmediately(t *testing.T) {
 	}
 	t.Logf("channel + worker + prepared checkout + local TCP write: %dus reused=%t", timing.Dispatch.DetectionToWriteUS, timing.Dispatch.ConnectionReused)
 }
+
+func TestDefiniteCheckoutRefusalWakesWaitingGroupBeforeCartCleanup(t *testing.T) {
+	state, _, _, stock := hotFixture(t)
+	firstCheckout := make(chan struct{})
+	rejectFirst := make(chan struct{})
+	finishCleanup := make(chan struct{})
+	secondCheckout := make(chan struct{})
+	allowRejection := sync.OnceFunc(func() { close(rejectFirst) })
+	var attempts atomic.Int32
+	var rejectedCart atomic.Pointer[string]
+	base, err := state.OVH.ClientFor("hot-eu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := base.Client.Transport
+	variants := func(status string) []map[string]interface{} {
+		return []map[string]interface{}{{"fqn": "plan.ram-32g", "datacenters": []interface{}{
+			map[string]interface{}{"datacenter": "gra", "availability": status},
+			map[string]interface{}{"datacenter": "fra", "availability": status},
+		}}}
+	}
+	base.Client.Transport = preorderTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/availabilities") {
+			status := "unavailable"
+			if stock.Load() {
+				status = "1H-low"
+			}
+			body, err := json.Marshal(variants(status))
+			if err != nil {
+				return nil, err
+			}
+			return testSaleResponse(r, http.StatusOK, string(body)), nil
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/checkout") {
+			switch attempts.Add(1) {
+			case 1:
+				cart := strings.TrimSuffix(r.URL.Path, "/checkout")
+				rejectedCart.Store(&cart)
+				close(firstCheckout)
+				<-rejectFirst
+				return testSaleResponse(r, http.StatusBadRequest, `{"message":"sold out"}`), nil
+			case 2:
+				close(secondCheckout)
+			}
+		}
+		if cart := rejectedCart.Load(); r.Method == http.MethodDelete && cart != nil && r.URL.Path == *cart {
+			<-finishCleanup
+		}
+		return transport.RoundTrip(r)
+	})
+	for i, dc := range []string{"gra", "fra"} {
+		state.Queue = append(state.Queue, types.QueueItem{
+			ID: fmt.Sprintf("group-failover-%d", i), AccountID: "hot-eu", PlanCode: "plan", Datacenter: dc, Options: []string{"ram-32g"},
+			Status: "running", RetryInterval: 60, OrderGroup: "failover", GroupLimit: 1,
+		})
+	}
+	if err := state.SaveQueue(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); processQueueLoop(ctx, state, PurchaseServer) }()
+	defer func() { allowRejection(); close(finishCleanup); cancel(); <-done }()
+	await := func(condition func() bool, message string) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		for !condition() {
+			if time.Now().After(deadline) {
+				t.Fatal(message)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	await(func() bool {
+		timings := LastTimings()
+		return timings["group-failover-0"].Outcome == "unavailable" && timings["group-failover-1"].Outcome == "unavailable"
+	}, "both tasks did not prepare carts")
+	stock.Store(true)
+	state.StockSignals.Observe(app.StockSignal{AccountID: "hot-eu", PlanCode: "plan", DetectedAt: time.Now(), Variants: variants("1H-low")})
+	select {
+	case <-firstCheckout:
+	case <-time.After(4 * time.Second):
+		t.Fatal("first checkout did not start")
+	}
+	await(func() bool {
+		state.QueueMu.Lock()
+		defer state.QueueMu.Unlock()
+		return state.Queue[0].OrderPhase == "waitingQuota" || state.Queue[1].OrderPhase == "waitingQuota"
+	}, "backup task never waited for the quota")
+	rejectedAt := time.Now()
+	allowRejection()
+	select {
+	case <-secondCheckout:
+		t.Logf("definite refusal to backup checkout: %s", time.Since(rejectedAt))
+	case <-time.After(1500 * time.Millisecond):
+		quota, _ := state.DB.QueueQuota(types.QueueItem{OrderGroup: "failover", GroupLimit: 1})
+		t.Fatalf("backup checkout waited for the quota timer or cart cleanup, quota=%+v", quota)
+	}
+	await(func() bool {
+		quota, err := state.DB.QueueQuota(types.QueueItem{OrderGroup: "failover", GroupLimit: 1})
+		return err == nil && quota.Ordered == 1 && quota.Reserved == 1
+	}, "expected exactly one completed order")
+}

@@ -100,11 +100,16 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 
 	var signal *app.StockSignal
 	runAll := false
+	unsubscribeQuota := func() {}
+	defer func() { unsubscribeQuota() }()
 	for ctx.Err() == nil {
+		unsubscribeQuota()
 		members := groupMembers(state, key)
 		if len(members) == 0 {
 			return
 		}
+		var quotaChanged <-chan struct{}
+		quotaChanged, unsubscribeQuota = watchQuota(ctx, members)
 		// 离开本组的任务(完成/暂停/删除/改配置)释放它的预装购物车
 		present := map[string]bool{}
 		for _, m := range members {
@@ -173,7 +178,10 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 			continue
 		}
 
-		interval, waitingForStock := groupInterval(state, members, outcomes)
+		interval, waitingForStock, waitingForQuota := groupInterval(state, members, outcomes)
+		if !waitingForQuota {
+			quotaChanged = nil
+		}
 		timer := time.NewTimer(interval)
 		waiting := true
 		for waiting {
@@ -182,6 +190,10 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 				timer.Stop()
 				return
 			case <-timer.C:
+				waiting = false
+			case <-quotaChanged:
+				timer.Stop()
+				runAll = true
 				waiting = false
 			case <-wake:
 				// 新加/恢复的组员不用等满一个间隔才开始预装
@@ -286,7 +298,7 @@ func touchWaitingMembers(state *app.State, members []types.QueueItem) {
 }
 
 // groupInterval 组的等待间隔:取组员里最短的重试间隔,再按本轮结果调整(与单任务规则一致)。
-func groupInterval(state *app.State, members []types.QueueItem, outcomes []Outcome) (time.Duration, bool) {
+func groupInterval(state *app.State, members []types.QueueItem, outcomes []Outcome) (time.Duration, bool, bool) {
 	interval := time.Duration(0)
 	for _, m := range members {
 		d := time.Duration(types.ClampRetryInterval(m.RetryInterval, state.Config.RetryInterval())) * time.Second
@@ -325,5 +337,5 @@ func groupInterval(state *app.State, members []types.QueueItem, outcomes []Outco
 	if interval <= 0 {
 		interval = time.Second
 	}
-	return interval, waitingForStock
+	return interval, waitingForStock, quota
 }

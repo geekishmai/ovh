@@ -121,6 +121,7 @@ func ProcessQueueLoop(state *app.State) {
 // processQueueLoop 为每个任务维护独立 worker,慢查询/落库/通知不再挡住其它机房。
 func processQueueLoop(loopCtx context.Context, state *app.State, purchase func(context.Context, *app.State, *types.QueueItem) Outcome) {
 	ctx, cancel := context.WithCancel(loopCtx)
+	ctx = context.WithValue(ctx, quotaSignalsKey{}, &quotaSignals{listeners: make(map[chan struct{}]map[string]bool)})
 	sales := newSaleWatcher(ctx, state)
 	stocks := newStockWatcher(ctx, state)
 	var wg sync.WaitGroup
@@ -287,6 +288,8 @@ func taskWorker(ctx context.Context, state *app.State, item types.QueueItem, pur
 	state.QueueMu.Unlock()
 	defer state.UnregisterTaskCancel(item.ID)
 	ctx = context.WithValue(ctx, cartSessionKey{}, session)
+	quotaChanged, unsubscribeQuota := watchQuota(ctx, []types.QueueItem{item})
+	defer unsubscribeQuota()
 	var signal *app.StockSignal
 	for ctx.Err() == nil {
 		state.QueueMu.Lock()
@@ -310,6 +313,11 @@ func taskWorker(ctx context.Context, state *app.State, item types.QueueItem, pur
 			attemptCtx = context.WithValue(attemptCtx, stockSignalKey{}, *signal)
 			signal = nil
 		}
+		// Releases before the next quota check are already reflected in the database.
+		select {
+		case <-quotaChanged:
+		default:
+		}
 		outcome := runQueueAttempt(attemptCtx, state, *current, purchase)
 		if outcome.Success || outcome.Fatal || outcome.PauseTask || outcome.Cancelled || outcome.GroupStopped != "" {
 			return
@@ -321,8 +329,10 @@ func taskWorker(ctx context.Context, state *app.State, item types.QueueItem, pur
 		if outcome.WaitingForCatalog && interval > catalog.PreorderCheckInterval {
 			interval = catalog.PreorderCheckInterval
 		}
+		var wakeOnQuota <-chan struct{}
 		if outcome.WaitingForQuota {
 			interval = 2 * time.Second
+			wakeOnQuota = quotaChanged
 		}
 		if outcome.RetryAfter > interval {
 			interval = outcome.RetryAfter
@@ -338,6 +348,9 @@ func taskWorker(ctx context.Context, state *app.State, item types.QueueItem, pur
 				timer.Stop()
 				return
 			case <-timer.C:
+				waiting = false
+			case <-wakeOnQuota:
+				timer.Stop()
 				waiting = false
 			case <-saleChanges:
 				if outcome.WaitingForCatalog || outcome.WaitingForStock {
