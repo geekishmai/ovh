@@ -134,6 +134,7 @@ type State struct {
 	QueueMu          sync.Mutex
 	Queue            []types.QueueItem
 	StockSignals     StockSignals
+	QuotaSignals     QuotaSignals
 	// MonitorIntervalSeconds 由监控写入当前检查间隔,抢购的共享库存探测据此加快(不慢于 2 秒)
 	MonitorIntervalSeconds atomic.Int64
 	OrderPrewarm           OrderPrewarmer

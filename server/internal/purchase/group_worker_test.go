@@ -269,3 +269,47 @@ func TestProbeStartsRestBeforeItsOwnCheckoutFinishes(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaWakeOnlyRetriesWaitingMembers(t *testing.T) {
+	state := queueCompletionState(t)
+	state.Queue = sameConfigQueue(2)
+	for i := range state.Queue {
+		state.Queue[i].OrderGroup = "one-order"
+	}
+	rejected := state.Queue[0].ID
+	waiter := state.Queue[1].ID
+	waiting := make(chan struct{})
+	retried := make(chan string, 4)
+	var rejectedCalls, waiterCalls atomic.Int32
+	stop := runLoop(t, state, func(ctx context.Context, _ *app.State, item *types.QueueItem) Outcome {
+		if item.ID == rejected {
+			if rejectedCalls.Add(1) == 1 {
+				ctx.Value(stockFoundKey{}).(func())()
+				select {
+				case <-ctx.Done():
+					return Outcome{Cancelled: true}
+				case <-waiting:
+				}
+				state.QuotaSignals.Publish(item.OrderGroup)
+				return Outcome{Attempted: true}
+			}
+		} else if waiterCalls.Add(1) == 1 {
+			close(waiting)
+			return Outcome{WaitingForQuota: true}
+		}
+		retried <- item.ID
+		return Outcome{Cancelled: true}
+	})
+	defer stop()
+	select {
+	case id := <-retried:
+		if id != waiter {
+			t.Fatalf("quota wake retried %s, want %s", id, waiter)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("quota wake did not retry the waiting task")
+	}
+	if rejectedCalls.Load() != 1 {
+		t.Fatal("quota wake also retried the rejected task")
+	}
+}

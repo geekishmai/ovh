@@ -41,7 +41,8 @@ func (s *State) ResumeQueueItem(id, status string) error {
 			next[i].FailureCount = 0
 		}
 		key := s.automaticOrderKey(item)
-		if err := s.DB.ResumeQueueItem(next[i], key, resuming); err != nil {
+		released, err := s.DB.ResumeQueueItem(next[i], key, resuming)
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrQueueNotFound
 			}
@@ -52,6 +53,9 @@ func (s *State) ResumeQueueItem(id, status string) error {
 		}
 		s.automaticOrderBlocks[key] = false
 		s.Queue = next
+		if released {
+			s.QuotaSignals.Publish(item.OrderGroup)
+		}
 		return nil
 	}
 	return ErrQueueNotFound

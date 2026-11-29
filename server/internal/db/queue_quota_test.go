@@ -72,8 +72,8 @@ func TestTotalOrderQuotaPersistsAndReservesAtomically(t *testing.T) {
 	if err != nil || quota.Reserved != 2 || quota.Ordered != 1 || quota.Uncertain != 1 {
 		t.Fatal(quota, err)
 	}
-	if err := database.ResumeQueueItem(uncertain, "test:block", true); err != nil {
-		t.Fatal(err)
+	if released, err := database.ResumeQueueItem(uncertain, "test:block", true); err != nil || !released {
+		t.Fatal(released, err)
 	}
 	quota, err = database.QueueQuota(items[0])
 	if err != nil || quota.Reserved != 1 || quota.Uncertain != 0 || quota.Ordered != 1 {
