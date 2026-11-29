@@ -425,10 +425,12 @@ func TestDefiniteCheckoutRefusalWakesWaitingGroupBeforeCartCleanup(t *testing.T)
 	firstCheckout := make(chan struct{})
 	rejectFirst := make(chan struct{})
 	finishCleanup := make(chan struct{})
-	secondCheckout := make(chan struct{})
+	cleanupStarted := make(chan struct{})
+	secondCheckout := make(chan string, 1)
 	allowRejection := sync.OnceFunc(func() { close(rejectFirst) })
 	var attempts atomic.Int32
 	var rejectedCart atomic.Pointer[string]
+	var rejectedTask string
 	base, err := state.OVH.ClientFor("hot-eu")
 	if err != nil {
 		t.Fatal(err)
@@ -453,18 +455,24 @@ func TestDefiniteCheckoutRefusalWakesWaitingGroupBeforeCartCleanup(t *testing.T)
 			return testSaleResponse(r, http.StatusOK, string(body)), nil
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/checkout") {
+			var taskID string
+			if err := state.DB.Get(&taskID, "SELECT task_id FROM queue_order_claims WHERE group_id='failover' AND state='pending'"); err != nil {
+				return nil, err
+			}
 			switch attempts.Add(1) {
 			case 1:
 				cart := strings.TrimSuffix(r.URL.Path, "/checkout")
 				rejectedCart.Store(&cart)
+				rejectedTask = taskID
 				close(firstCheckout)
 				<-rejectFirst
 				return testSaleResponse(r, http.StatusBadRequest, `{"message":"sold out"}`), nil
 			case 2:
-				close(secondCheckout)
+				secondCheckout <- taskID
 			}
 		}
 		if cart := rejectedCart.Load(); r.Method == http.MethodDelete && cart != nil && r.URL.Path == *cart {
+			close(cleanupStarted)
 			<-finishCleanup
 		}
 		return transport.RoundTrip(r)
@@ -511,11 +519,19 @@ func TestDefiniteCheckoutRefusalWakesWaitingGroupBeforeCartCleanup(t *testing.T)
 	rejectedAt := time.Now()
 	allowRejection()
 	select {
-	case <-secondCheckout:
+	case taskID := <-secondCheckout:
+		if taskID == rejectedTask {
+			t.Fatal("the rejected task reclaimed the slot")
+		}
 		t.Logf("definite refusal to backup checkout: %s", time.Since(rejectedAt))
 	case <-time.After(1500 * time.Millisecond):
 		quota, _ := state.DB.QueueQuota(types.QueueItem{OrderGroup: "failover", GroupLimit: 1})
 		t.Fatalf("backup checkout waited for the quota timer or cart cleanup, quota=%+v", quota)
+	}
+	select {
+	case <-cleanupStarted:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("cleanup did not start for the rejected cart")
 	}
 	await(func() bool {
 		quota, err := state.DB.QueueQuota(types.QueueItem{OrderGroup: "failover", GroupLimit: 1})

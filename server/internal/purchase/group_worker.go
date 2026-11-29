@@ -100,6 +100,7 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 
 	var signal *app.StockSignal
 	runAll := false
+	var quotaWaiters map[string]bool
 	unsubscribeQuota := func() {}
 	defer func() { unsubscribeQuota() }()
 	for ctx.Err() == nil {
@@ -109,7 +110,7 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 			return
 		}
 		var quotaChanged <-chan struct{}
-		quotaChanged, unsubscribeQuota = watchQuota(ctx, members)
+		quotaChanged, unsubscribeQuota = state.QuotaSignals.Subscribe(members)
 		// 离开本组的任务(完成/暂停/删除/改配置)释放它的预装购物车
 		present := map[string]bool{}
 		for _, m := range members {
@@ -126,14 +127,23 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 		}
 
 		targets := members
-		if !runAll && signal == nil && len(members) > groupPrewarmSlots {
+		probe := quotaWaiters == nil && !runAll && signal == nil && len(members) > groupPrewarmSlots
+		if quotaWaiters != nil {
+			targets = nil
+			for _, member := range members {
+				if quotaWaiters[member.ID] {
+					targets = append(targets, member)
+				}
+			}
+			quotaWaiters = nil
+		} else if probe {
 			targets = members[:groupPrewarmSlots]
 			touchWaitingMembers(state, members[groupPrewarmSlots:])
 		}
 		sem := make(chan struct{}, groupFanout)
 		var outcomes []Outcome
 		fannedOut := false
-		if len(targets) < len(members) {
+		if probe {
 			// 探测轮:探测任务看到货时立刻并发启动其余组员,与它自己的结账同时进行
 			rest := members[len(targets):]
 			restDone := make(chan []Outcome, 1)
@@ -159,6 +169,9 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 			outcomes = runGroupRound(ctx, state, targets, sessions, signal, purchase, busy, sem, nil)
 		}
 		signal, runAll = nil, false
+		if fannedOut {
+			targets = members
+		}
 
 		stockSeen, retryNow := false, false
 		for _, o := range outcomes {
@@ -170,7 +183,7 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 			}
 		}
 		// 兜底:探测任务看到货但回调没触发(例如复用了库存信号),其余组员不等下一轮,立刻全部提交
-		if stockSeen && !fannedOut && len(targets) < len(members) {
+		if stockSeen && probe && !fannedOut {
 			runAll = true
 			continue
 		}
@@ -193,7 +206,12 @@ func groupWorker(ctx context.Context, state *app.State, key, account, planCode s
 				waiting = false
 			case <-quotaChanged:
 				timer.Stop()
-				runAll = true
+				quotaWaiters = make(map[string]bool)
+				for i, outcome := range outcomes {
+					if outcome.WaitingForQuota {
+						quotaWaiters[targets[i].ID] = true
+					}
+				}
 				waiting = false
 			case <-wake:
 				// 新加/恢复的组员不用等满一个间隔才开始预装

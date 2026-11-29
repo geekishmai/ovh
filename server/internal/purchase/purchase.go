@@ -392,7 +392,7 @@ func PurchaseServer(ctx context.Context, state *app.State, item *types.QueueItem
 	}
 	setOrderPhase(state, item.ID, "submitting")
 	if ctx.Err() != nil || state.IsTaskDeleted(item.ID) {
-		_ = releaseQueueOrder(ctx, state, *item)
+		_ = releaseQueueOrder(state, *item)
 		return cancelledOutcome(state, item, "结账登记后复核")
 	}
 	var checkoutResult map[string]interface{}
@@ -414,7 +414,7 @@ func PurchaseServer(ctx context.Context, state *app.State, item *types.QueueItem
 	if err := checkoutErr; err != nil && ovh.CheckoutNotSent(err, dispatch.WroteRequest) {
 		// 请求没有完整写出,OVH 不可能创建订单:释放登记,保留同一辆已核验的购物车并重新签名,
 		// 尽快重试。不计失败次数、不暂停任务,也不写失败历史(这不是一次被拒的下单)。
-		if releaseErr := releaseQueueOrder(ctx, state, *item); releaseErr != nil {
+		if releaseErr := releaseQueueOrder(state, *item); releaseErr != nil {
 			recordFailureStatus(state, item, "结账请求未发出但登记未能清除,请人工核对: "+releaseErr.Error(), "uncertain")
 			return Outcome{PauseTask: true}
 		}
@@ -432,7 +432,7 @@ func PurchaseServer(ctx context.Context, state *app.State, item *types.QueueItem
 	if err := checkoutErr; err != nil {
 		retryPrepared := ready && expiredCartError(err)
 		if !checkoutUncertain(err) {
-			releaseErr := releaseQueueOrder(ctx, state, *item)
+			releaseErr := releaseQueueOrder(state, *item)
 			cart.cleanupInBackground()
 			if releaseErr != nil {
 				recordFailureStatus(state, item, "结账被拒绝但登记未能清除,请人工核对: "+releaseErr.Error(), "uncertain")

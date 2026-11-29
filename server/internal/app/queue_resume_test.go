@@ -67,3 +67,29 @@ func TestExplicitResumeClearsOnlyTheSelectedCheckoutClaim(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeSignalsGroupWhenItReleasesQuota(t *testing.T) {
+	state := enqueueTestState(t)
+	item := types.QueueItem{ID: "resume", Status: "paused", OrderGroup: "one-order", GroupLimit: 1}
+	state.Queue = []types.QueueItem{item}
+	if err := state.SaveQueue(); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := state.DB.ClaimQueueOrder(item); err != nil || !won {
+		t.Fatal("claim failed", err)
+	}
+	waiter := types.QueueItem{ID: "waiting", OrderGroup: item.OrderGroup, GroupLimit: 1}
+	wake, unsubscribe := state.QuotaSignals.Subscribe([]types.QueueItem{waiter})
+	defer unsubscribe()
+	if err := state.ResumeQueueItem(item.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("group was not notified after releasing the claim")
+	}
+	if won, err := state.DB.ClaimQueueOrder(waiter); err != nil || !won {
+		t.Fatal("released slot is not claimable", err)
+	}
+}
